@@ -17,6 +17,7 @@ interface _GlobalComponents {
   CanvasUnitActions: typeof import("../../components/CanvasUnitActions.vue")['default']
   DocumentCanvas: typeof import("../../components/DocumentCanvas.vue")['default']
   LivePdfPreview: typeof import("../../components/LivePdfPreview.vue")['default']
+  NewTemplateDialog: typeof import("../../components/NewTemplateDialog.vue")['default']
   NodeTree: typeof import("../../components/NodeTree.vue")['default']
   PropertyForm: typeof import("../../components/PropertyForm.vue")['default']
   PropertyInspector: typeof import("../../components/PropertyInspector.vue")['default']
@@ -51,6 +52,7 @@ interface _GlobalComponents {
   LazyCanvasUnitActions: LazyComponent<typeof import("../../components/CanvasUnitActions.vue")['default']>
   LazyDocumentCanvas: LazyComponent<typeof import("../../components/DocumentCanvas.vue")['default']>
   LazyLivePdfPreview: LazyComponent<typeof import("../../components/LivePdfPreview.vue")['default']>
+  LazyNewTemplateDialog: LazyComponent<typeof import("../../components/NewTemplateDialog.vue")['default']>
   LazyNodeTree: LazyComponent<typeof import("../../components/NodeTree.vue")['default']>
   LazyPropertyForm: LazyComponent<typeof import("../../components/PropertyForm.vue")['default']>
   LazyPropertyInspector: LazyComponent<typeof import("../../components/PropertyInspector.vue")['default']>

@@ -17,6 +17,7 @@ type LazyComponent<T> = DefineComponent<HydrationStrategies, {}, {}, {}, {}, {},
 export const CanvasUnitActions: typeof import("../components/CanvasUnitActions.vue")['default']
 export const DocumentCanvas: typeof import("../components/DocumentCanvas.vue")['default']
 export const LivePdfPreview: typeof import("../components/LivePdfPreview.vue")['default']
+export const NewTemplateDialog: typeof import("../components/NewTemplateDialog.vue")['default']
 export const NodeTree: typeof import("../components/NodeTree.vue")['default']
 export const PropertyForm: typeof import("../components/PropertyForm.vue")['default']
 export const PropertyInspector: typeof import("../components/PropertyInspector.vue")['default']
@@ -51,6 +52,7 @@ export const NuxtIsland: typeof import("../node_modules/.pnpm/nuxt@3.21.11_@oxc-
 export const LazyCanvasUnitActions: LazyComponent<typeof import("../components/CanvasUnitActions.vue")['default']>
 export const LazyDocumentCanvas: LazyComponent<typeof import("../components/DocumentCanvas.vue")['default']>
 export const LazyLivePdfPreview: LazyComponent<typeof import("../components/LivePdfPreview.vue")['default']>
+export const LazyNewTemplateDialog: LazyComponent<typeof import("../components/NewTemplateDialog.vue")['default']>
 export const LazyNodeTree: LazyComponent<typeof import("../components/NodeTree.vue")['default']>
 export const LazyPropertyForm: LazyComponent<typeof import("../components/PropertyForm.vue")['default']>
 export const LazyPropertyInspector: LazyComponent<typeof import("../components/PropertyInspector.vue")['default']>

@@ -1,4 +1,5 @@
 <script setup>
+import NewTemplateDialog from '../components/NewTemplateDialog.vue'
 import LivePdfPreview from '../components/LivePdfPreview.vue'
 import { templatesApi, ApiError, request } from '../lib/api.mjs'
 import {copy, initialPayload, factories, getAt,replaceAt,removeAt,moveAt,appendAt} from '../lib/model.mjs'
@@ -10,17 +11,17 @@ const templates=ref([]),selectedId=ref(''), selectedPath=ref(['layout']), payloa
 const template=ref(null),draftRevision=ref(0),versions=ref([]),busy=ref(false),busyAction=ref(''),message=ref(''),error=ref('')
 const livePreview=ref(false),previewSession=ref(0)
 const dirty=ref(false),previewUrl=ref(''),diagnostics=ref(null),activeTab=ref('layout'),pdfTab=ref(false),readOnly=ref(false)
-const panelJson=ref(''),panelJsonError=ref(''),newCode=ref(''),newName=ref(''),publishComment=ref(''),actor=ref('editor')
+const panelJson=ref(''),panelJsonError=ref(''),publishComment=ref(''),actor=ref('editor')
 const node=computed(()=>getAt(payload.value,selectedPath.value))
 const selectedAvailableWidthMm=computed(()=>availableWidthForNode(payload.value,selectedPath.value))
 const picker=ref(null), dragging=ref(null), armedKind=ref(''), paletteDragging=ref(false)
-const newFormat=ref('json'), resolvedSource=ref(null), conversionWarnings=ref([])
+const createOpen=ref(false), resolvedSource=ref(null), conversionWarnings=ref([])
 const activeFormat=computed(()=>templateFormats.find(format=>format.id===(payload.value.format||'json')))
 const textMode=computed(()=>activeFormat.value.id!=='json')
 const resolvedDocument=computed(()=>textMode.value && resolvedSource.value!==null
  ? {format:activeFormat.value.id,source:resolvedSource.value}
  : null)
-const cachedModes=new Map()
+const lastJsonDraft=shallowRef(null)
 const latestJsonVersion=computed(()=>versions.value.find(version=>(version.format||'json')==='json'))
 const jsonLayoutInput=ref(null)
 const tabs=computed(()=>[
@@ -94,22 +95,39 @@ async function run(action,fn){
  message.value=''
  try{return await fn()}
  catch(e){
+  const legacyConversion=action==='convert' && e instanceof ApiError &&
+   e.status===422 && e.detail?.code==='FORMAT_CONVERSION_UNSUPPORTED'
   const legacy=e instanceof ApiError && (
-   (action==='convert' && e.status===404) ||
+   (['convert','create'].includes(action) && e.status===404) ||
    (textMode.value && e.status===422 && e.detail?.code==='TEMPLATE_PAYLOAD_INVALID' && e.message.includes('layout object required'))
   )
-  error.value=legacy?'Подключён backend старой версии. Для PMD и Typst запустите обновлённый Document Platform.':
-   e instanceof ApiError?`HTTP ${e.status}: ${e.message}`:(e?.message||String(e))
+  if(legacyConversion){
+   error.value='Подключён backend без обратной конвертации. Перезапустите Document Platform из обновлённой сборки.'
+  }else if(legacy){
+   error.value='Подключён backend старой версии. Запустите обновлённый Document Platform.'
+  }else{
+   error.value=e instanceof ApiError?`HTTP ${e.status}: ${e.message}`:(e?.message||String(e))
+  }
  }finally{busy.value=false;busyAction.value=''}
 }
 async function loadTemplates(){await run('list',async()=>{templates.value=await templatesApi.list()})}
 function resetPreview(){if(previewUrl.value){URL.revokeObjectURL(previewUrl.value);previewUrl.value=''}}
-async function choose(id){if(dirty.value && !confirm('Изменения черновика не сохранены. Продолжить?'))return
- await run('load',async()=>{const [t,d,v]=await Promise.all([templatesApi.get(id),templatesApi.draft(id),templatesApi.versions(id)]);selectedId.value=id;template.value=t;draftRevision.value=d.revision;versions.value=v;selectedPath.value=['layout'];picker.value=null;dragging.value=null;armedKind.value='';dirty.value=false;diagnostics.value=null;resetPreview();setPayloadMode(d.payload);readOnly.value=false})}
+function confirmDiscard() {
+ return !dirty.value || confirm('Изменения черновика не сохранены. Продолжить?')
+}
+async function choose(id) {
+ if(confirmDiscard()) await run('load',()=>loadTemplate(id))
+}
+async function loadTemplate(id) {
+ const [t,d,v]=await Promise.all([templatesApi.get(id),templatesApi.draft(id),templatesApi.versions(id)])
+ selectedId.value=id;template.value=t;draftRevision.value=d.revision;versions.value=v
+ selectedPath.value=['layout'];picker.value=null;dragging.value=null;armedKind.value=''
+ dirty.value=false;resetPreview();setPayloadMode(d.payload);readOnly.value=false
+}
 function touch(next){payload.value=next;dirty.value=true;diagnostics.value=null;resolvedSource.value=null;resetPreview()}
 function setPayloadMode(next) {
  previewSession.value++
- cachedModes.clear()
+ lastJsonDraft.value=null
  conversionWarnings.value=[]
  payload.value=copy(next)
  resolvedSource.value=null
@@ -122,26 +140,26 @@ async function selectFormat(event) {
  event.target.value=from
  if(readOnly.value||busy.value||format===from)return
  const previous=payload.value
- const stored=cachedModes.get(format)
- if(!stored && from!=='json'){
-  error.value='Для смены формата откройте JSON Layout этого шаблона или создайте шаблон нужного формата.'
-  return
- }
  await run('convert',async()=>{
-  const result=stored
-   ? {...stored,payload:{...copy(stored.payload),data:copy(previous.data||{}),meta:copy(previous.meta||{})}}
-   : await templatesApi.convert(previous,format)
-  cachedModes.set(from,{payload:copy(previous),warnings:conversionWarnings.value})
-  conversionWarnings.value=result.warnings||[]
+  const lookUpHistory=from!=='json'&&!previous.jsonOrigin
+  const result=await templatesApi.convert(previous,format,lookUpHistory?selectedId.value:null)
+  const warnings=result.warnings||[]
+  if(warnings.some(warning=>warning.code==='JSON_ORIGIN_FROM_HISTORY') &&
+     !confirm('Найден сохранённый JSON Layout этого шаблона. Применение заменит текущий текстовый исходник. Сменить формат на основе JSON Layout?'))return
+  if(warnings.some(warning=>warning.code==='TEXT_SOURCE_DIFFERS_FROM_JSON') &&
+     !confirm('Результат построен из эталонного JSON Layout. Применение заменит ручные правки текстового исходника. Сменить формат?'))return
+  if(warnings.some(warning=>warning.code==='TEXT_SOURCE_EXPANDED') &&
+     !confirm('Документ на текущих данных подготовлен. После смены формата теги Jinja и код исходника потребуется настроить заново. Применить результат к черновику?'))return
+  if(from==='json')lastJsonDraft.value=copy(previous)
+  conversionWarnings.value=warnings
   touch(result.payload)
   selectedPath.value=['layout']
   activeTab.value=textMode.value?'source':'layout'
-  message.value=stored?'Черновик формата восстановлен.':
-   'Структура текущего отчёта перенесена. Проверьте результат перед сохранением черновика.'
+  message.value='Формат черновика изменён. Проверьте результат перед сохранением.'
  })
 }
 function requestReconversion(){
- if(cachedModes.has('json')||latestJsonVersion.value)void reconvertFromJson()
+ if(payload.value.jsonOrigin?.model||lastJsonDraft.value||latestJsonVersion.value)void reconvertFromJson()
  else jsonLayoutInput.value?.click()
 }
 async function reconvertFromFile(event){
@@ -151,19 +169,25 @@ async function reconvertFromFile(event){
 }
 async function reconvertFromJson(file){
  if(readOnly.value||busy.value||!textMode.value)return
- const cachedJson=cachedModes.get('json')?.payload
+ const current=payload.value
+ const canonical=current.jsonOrigin?.model
+ const cachedJson=lastJsonDraft.value
  const version=latestJsonVersion.value
- const base=file?.name||(cachedJson?'JSON Layout текущего сеанса':`JSON Layout версии v${version.number}`)
- if(!confirm(`Заменить исходник черновика результатом конвертации из «${base}»?`))return
+ const base=file?.name||(canonical?'эталонный JSON Layout':cachedJson?'JSON Layout текущего сеанса':`JSON Layout версии v${version.number}`)
+ if(!confirm(`Заменить текстовый исходник и его фрагменты результатом конвертации из «${base}»?`))return
  await run('convert',async()=>{
-  const current=payload.value
-  const json=file?JSON.parse(await file.text()):(cachedJson||(await templatesApi.version(selectedId.value,version.number)).payload)
-  const result=await templatesApi.convert(json,activeFormat.value.id)
-  const draft={...result.payload,data:copy(current.data||{}),meta:copy(current.meta||{})}
-  if(current.resources)draft.resources=copy(current.resources)
-  cachedModes.set('json',{payload:copy(json),warnings:[]})
-  conversionWarnings.value=result.warnings||[]
-  touch(draft)
+  const imported=file?await templatesApi.importFile(file,'json'):null
+  const json=imported?.payload||canonical||cachedJson||(await templatesApi.version(selectedId.value,version.number)).payload
+  const draft={
+   ...json,
+   data:current.data||{},
+   meta:current.meta||{},
+   assets:{...current.assets,...json.assets}
+  }
+  const result=await templatesApi.convert(draft,activeFormat.value.id)
+  lastJsonDraft.value=copy(draft)
+  conversionWarnings.value=[...(imported?.warnings||[]),...(result.warnings||[])]
+  touch(result.payload)
   selectedPath.value=['layout']
   activeTab.value='source'
   message.value='Исходник черновика обновлён из JSON Layout. Проверьте PDF перед сохранением.'
@@ -260,7 +284,27 @@ async function render(format){
  })
 }
 function downloadBlob(blob,name){const link=document.createElement('a');const url=URL.createObjectURL(blob);link.href=url;link.download=name;document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),5000)}
-async function create(){if(!newCode.value||!newName.value){error.value='Укажите код и название';return}await run('create',async()=>{const t=await templatesApi.create(newCode.value,newName.value,'',newFormat.value==='json'?initialPayload():startTextPayload(newFormat.value));newCode.value='';newName.value='';templates.value=await templatesApi.list();await choose(t.id);message.value='Шаблон создан'})}
+function openCreate() {
+ error.value=''
+ createOpen.value=true
+}
+async function create({code,name,format,file}) {
+ if(busy.value||!confirmDiscard())return
+ await run('create',async()=>{
+  const result=file ? await templatesApi.importFile(file,format) :
+   {payload:format==='json'?initialPayload():startTextPayload(format),warnings:[]}
+  const created=await templatesApi.create(code,name,'',result.payload)
+  createOpen.value=false
+  templates.value=[created,...templates.value]
+  await loadTemplate(created.id)
+  conversionWarnings.value=result.warnings||[]
+  message.value='Черновик создан'
+ })
+}
+function downloadTemplate() {
+ const content=new Blob([JSON.stringify(payload.value,null,2)],{type:'application/json'})
+ downloadBlob(content,`${template.value.code}.template.json`)
+}
 function setCanvas(path,value){const next=copy(payload.value);next.canvas??={};let current=next.canvas;for(let i=0;i<path.length-1;i++){if(!current[path[i]] || typeof current[path[i]]!=='object')current[path[i]]={};current=current[path[i]]}current[path.at(-1)]=value;touch(next)}
 function setJsonPanel(key){panelJson.value=JSON.stringify(payload.value[key]||{},null,2);panelJsonError.value=''}
 function applyJsonPanel(key){try{const parsed=JSON.parse(panelJson.value);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw Error('Требуется JSON-объект');const next=copy(payload.value);next[key]=parsed;touch(next);panelJsonError.value='';message.value='Изменение применено к локальному черновику'}catch(e){panelJsonError.value=e.message}}
@@ -282,14 +326,15 @@ onBeforeUnmount(resetPreview)
 </script>
 <template>
  <div class="app-shell">
+  <NewTemplateDialog :open="createOpen" :busy="busy" :error="error" @close="createOpen=false" @create="create"/>
   <header class="topbar compact-topbar">
    <div class="brand compact-brand"><button class="toolbar-icon top-toggle" :aria-pressed="sidebarVisible" :title="sidebarVisible?'Скрыть шаблоны':'Показать шаблоны'" @click="sidebarVisible=!sidebarVisible">☰</button><div class="brand-mark">D</div><div><strong>Document Visual Editor</strong><small>M9 · Редактор шаблонов</small></div></div>
    <div class="top-actions"><span v-if="selectedId" class="top-current" :title="template?.code">{{currentName}}</span><span v-if="dirty" class="unsaved">● Не сохранено</span><span v-if="readOnly" class="tag">Только чтение</span><button class="btn subtle" :disabled="busy" @click="loadTemplates" title="Обновить список">↻</button><button class="btn" :disabled="busy||!selectedId||readOnly||!dirty" @click="save">Сохранить</button><button class="btn primary" :disabled="busy||!selectedId||dirty||readOnly" @click="publish">Опубликовать</button></div>
   </header>
   <div class="layout" :class="{'without-sidebar':!sidebarVisible}">
-   <aside v-if="sidebarVisible" class="sidebar"><div class="sidebar-heading">Шаблоны <span class="count">{{templates.length}}</span><button class="toolbar-icon" title="Скрыть сайдбар" @click="sidebarVisible=false">‹</button></div><div class="new-template"><input v-model="newCode" placeholder="Код шаблона" aria-label="Код"/><input v-model="newName" placeholder="Название" aria-label="Название"/><select v-model="newFormat" aria-label="Формат нового шаблона"><option v-for="format in templateFormats" :key="format.id" :value="format.id">{{format.label}}</option></select><button class="mini primary full" :disabled="busy" @click="create">+ Создать шаблон</button></div><div class="template-list"><button v-for="t in templates" :key="t.id" :disabled="busy" class="template-item" :class="{selected:selectedId===t.id}" @click="choose(t.id)"><strong>{{t.name}}</strong><small>{{t.code}}</small><span class="dot" :class="{'dot-live':t.activeVersionId}"/></button></div><div class="side-footer">PostgreSQL · REST API</div></aside>
+   <aside v-if="sidebarVisible" class="sidebar"><div class="sidebar-heading">Шаблоны <span class="count">{{templates.length}}</span><button class="toolbar-icon" title="Скрыть сайдбар" @click="sidebarVisible=false">‹</button></div><div class="new-template"><button class="mini primary full" :disabled="busy" @click="openCreate">+ Создать шаблон</button></div><div class="template-list"><button v-for="t in templates" :key="t.id" :disabled="busy" class="template-item" :class="{selected:selectedId===t.id}" @click="choose(t.id)"><strong>{{t.name}}</strong><small>{{t.code}}</small><span class="dot" :class="{'dot-live':t.activeVersionId}"/></button></div><div class="side-footer">PostgreSQL · REST API</div></aside>
    <main class="workspace" v-if="selectedId">
-    <div class="workspace-header compact-workspace-header" :class="{'text-workspace-header':textMode}"><div class="document-identity"><span class="eyebrow" :title="template?.code">{{template?.code}}</span><span class="muted small">Черновик r{{draftRevision}} · v{{activeVersion?.number||'—'}}</span></div><div class="workspace-actions"><label>Формат <select aria-label="Формат" :value="activeFormat.id" :disabled="readOnly||busy" @change="selectFormat"><option v-for="format in templateFormats" :key="format.id" :value="format.id">{{format.label}}</option></select></label><template v-if="textMode && !readOnly"><input ref="jsonLayoutInput" type="file" accept=".json,application/json" hidden @change="reconvertFromFile"><button class="btn subtle" :disabled="busy" @click="requestReconversion">Повторить конвертацию из JSON</button></template><button class="btn subtle" :disabled="busy" @click="validate">Проверить</button><button class="btn subtle" :disabled="busy" @click="resolve">{{textMode?'Развернуть шаблон':'Resolve'}}</button><button class="btn subtle live-preview-toggle" type="button" :aria-pressed="livePreview" aria-label="Автопредпросмотр PDF" @click="toggleLivePreview">Live PDF</button><button class="btn primary" :disabled="busy" @click="render('pdf')">PDF</button><button class="btn subtle" :disabled="busy" @click="render('docx')">DOCX ↓</button><button v-if="textMode" class="btn subtle" :disabled="busy" @click="render('html')">HTML ↓</button><button v-if="textMode" class="btn subtle" :disabled="busy" @click="render('xlsx')">XLSX ↓</button></div></div>
+    <div class="workspace-header compact-workspace-header" :class="{'text-workspace-header':textMode}"><div class="document-identity"><span class="eyebrow" :title="template?.code">{{template?.code}}</span><span class="muted small">Черновик r{{draftRevision}} · v{{activeVersion?.number||'—'}}</span></div><div class="workspace-actions"><label>Формат <select aria-label="Формат" :value="activeFormat.id" :disabled="readOnly||busy" @change="selectFormat"><option v-for="format in templateFormats" :key="format.id" :value="format.id">{{format.label}}</option></select></label><template v-if="textMode && !readOnly"><input ref="jsonLayoutInput" type="file" accept=".json,application/json" hidden @change="reconvertFromFile"><button class="btn subtle" :disabled="busy" @click="requestReconversion">Повторить конвертацию из JSON</button></template><button class="btn subtle" :disabled="busy" @click="downloadTemplate">Экспорт шаблона ↓</button><button class="btn subtle" :disabled="busy" @click="validate">Проверить</button><button class="btn subtle" :disabled="busy" @click="resolve">{{textMode?'Развернуть шаблон':'Resolve'}}</button><button class="btn subtle live-preview-toggle" type="button" :aria-pressed="livePreview" aria-label="Автопредпросмотр PDF" @click="toggleLivePreview">Live PDF</button><button class="btn primary" :disabled="busy" @click="render('pdf')">PDF</button><button class="btn subtle" :disabled="busy" @click="render('docx')">DOCX ↓</button><button v-if="textMode" class="btn subtle" :disabled="busy" @click="render('html')">HTML ↓</button><button v-if="textMode" class="btn subtle" :disabled="busy" @click="render('xlsx')">XLSX ↓</button></div></div>
     <div v-if="error" class="alert error"><strong>Ошибка:</strong> {{error}} <button @click="error=''">×</button></div><div v-if="message" class="alert ok">{{message}}</div>
     <div class="tabbar"><button v-for="tab in tabs" :key="tab.id" :class="{active:activeTab===tab.id}" @click="switchTab(tab.id)">{{tab.name}}</button></div>
     <div class="workspace-content" :class="{'with-live-preview':livePreview && activeTab!=='preview'}">
@@ -298,10 +343,10 @@ onBeforeUnmount(resetPreview)
      :format="activeFormat.label" :extension="activeFormat.extension" :read-only="readOnly" :busy="busy" :compact="livePreview"
      @update:source="editSource" @update:resolved="editResolved" @resolve="resolve"
      @download="downloadSource" @open="loadSource"/>
-    <details v-if="textMode && conversionWarnings.length" class="conversion-warnings">
+    <details v-if="conversionWarnings.length" open class="conversion-warnings">
      <summary>Проверить после переноса ({{ conversionWarnings.length }})</summary>
      <ul>
-      <li v-for="warning in conversionWarnings" :key="warning.code">
+      <li v-for="(warning,index) in conversionWarnings" :key="index">
        {{ warning.message }} <code>{{ warning.path }}</code>
       </li>
      </ul>
