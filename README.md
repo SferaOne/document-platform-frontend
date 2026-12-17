@@ -38,3 +38,20 @@ The canvas is a structural preview, not an independent renderer. Real pagination
 ## V3: component palette and flow geometry
 
 See [V3-PALETTE-RESIZE.md](V3-PALETTE-RESIZE.md) for the Delphi-style permanent component palette, slot insertion, existing move DnD and dimension handles for containers, images and tables. Free absolute positioning is intentionally outside this iteration.
+
+## JSON Layout, Portable Markdown и Typst
+
+Выберите формат в форме **+ Создать шаблон** или в поле **Формат** открытого черновика.
+В JSON-режиме доступны Units, Canvas и инспектор. В PMD и Typst доступны исходник Jinja2,
+JSON-данные, текстовые фрагменты и панель готового документа. Кнопка **Получить**
+разворачивает и проверяет исходник. **Открыть файл** загружает готовый .pmd или .typ.
+Кнопки PDF, DOCX, HTML и XLSX в текстовых режимах используют текущий готовый документ,
+если он открыт. Сохранение и публикация относятся к шаблону и его данным.
+
+При смене формата существующего JSON-черновика редактор переносит текущий Layout через
+`/api/v1/editor/convert/{format}` и показывает предупреждения о различиях вёрстки.
+Стартовый пример используется при создании нового шаблона.
+
+Для работы новых режимов backend должен содержать текстовые API и миграцию PostgreSQL V2.
+Настройка рендереров и схема описаны в `TEXT-TEMPLATE-FORMATS.md` репозитория
+`document-platform-poc`.

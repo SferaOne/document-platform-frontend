@@ -14,8 +14,20 @@ const dropKey=ref('')
 // Presentation-only state: never written to JSON Layout or PostgreSQL.
 const collapsed=ref(false)
 const childCount=computed(()=>slots.value.reduce((sum,slot)=>sum+(getAt(props.root,slot.path)?.length||0),0))
-function toggleCollapse(event){event.stopPropagation();collapsed.value=!collapsed.value}
-function requestDelete(event){event.stopPropagation();emit('delete-unit',props.path)}
+const openUnitActions=inject('canvas-unit-actions')
+function showActions(event){
+ select(event)
+ const actions=[{label:collapsed.value?'Развернуть Unit':'Свернуть Unit',run:()=>{collapsed.value=!collapsed.value}}]
+ if(dragEnabled.value){
+  const index=props.path.at(-1), siblings=getAt(props.root,props.path.slice(0,-1))
+  actions.push(
+   {label:'Переместить выше',disabled:index===0,run:()=>emit('reorder',{path:props.path,delta:-1})},
+   {label:'Переместить ниже',disabled:index===siblings.length-1,run:()=>emit('reorder',{path:props.path,delta:1})},
+   {label:'Удалить Unit',danger:true,run:()=>emit('delete-unit',props.path)}
+  )
+ }
+ openUnitActions(event.currentTarget, actions)
+}
 function start(e){if(!dragEnabled.value)return;e.stopPropagation();e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',JSON.stringify(props.path));emit('drag-start',props.path)}
 function stop(e){e.stopPropagation();emit('drag-end')}
 function paletteDrag(e){return e.dataTransfer?.types?.includes(PALETTE_MIME)}
@@ -28,7 +40,7 @@ function accept(e,slotPath,index){
  }else emit('transfer',{slotPath,index})
 }
 function chooseInsert(e,slotPath,index){e.stopPropagation();if(props.armedKind)emit('insert-kind',{slotPath,index,kind:props.armedKind});else emit('insert',{slotPath,index})}
-function over(e,key){if(props.readOnly)return;e.stopPropagation();e.preventDefault();e.dataTransfer.dropEffect='move';dropKey.value=key}
+function over(e,key){if(props.readOnly)return;e.stopPropagation();e.preventDefault();e.dataTransfer.dropEffect=paletteDrag(e)?'copy':'move';dropKey.value=key}
 function select(e){e.stopPropagation();emit('select',props.path)}
 function htmlStyle(s={}){return {fontFamily:s.fontFamily||undefined,fontSize:`${s.fontSizePt||10}pt`,fontWeight:s.bold?'bold':'normal',fontStyle:s.italic?'italic':'normal',textDecoration:[s.underline?'underline':'',s.strikeThrough?'line-through':''].filter(Boolean).join(' ')||undefined,color:s.color||undefined}}
 const fmt=computed(()=>node.value.format||{})
@@ -111,70 +123,94 @@ function cancelResize(){
  resizeState.value=null;liveDimensions.value={};resizeHint.value=''
 }
 onBeforeUnmount(()=>{if(import.meta.client)cancelResize()})
-const unitText=computed(()=>node.value.content||[])
-// Keep Jinja delimiters out of Vue template interpolations: nested {{ }}
-// inside a Vue moustache expression confuses the Vue template parser.
-function displayRun(run){
-  if(run?.value !== undefined && run?.value !== null) return String(run.value)
-  return run?.field ? '{' + '{ ' + run.field + ' }' + '}' : ''
-}
+const unitText=computed(()=>(node.value.content||[]).map(run=>{
+ const text=run.value ?? (run.field ? '{{ ' + run.field + ' }}' : '')
+ const parts=String(text).split(/(\{\{[\s\S]*?\}\})/).filter(Boolean).map(part=>{
+  if(!part.startsWith('{{')||!part.endsWith('}}'))return {text:part}
+  const expression=part.slice(2,-2).replace(/^[-+]|[-+]$/g,'').trim()
+  const label=/^(?:[\w]+\.)+[\w]+$/.test(expression)?expression.split('.').at(-1):expression
+  return {text:label,expression:part}
+ })
+ return {style:htmlStyle(run.style),parts}
+}))
 const imageMode=computed(()=>node.value.format?.placement?.mode||'inline')
 const imageAnchor=computed(()=>node.value.format?.placement?.anchor||'cell')
 const imageLayer=computed(()=>node.value.format?.placement?.layer||'front')
-const browserImageSrc=computed(()=>{
+const imageSourceLabel=computed(()=>{
  const src=node.value.src||''
+ return src.startsWith('data:image/')?'Встроенное изображение':src||'Источник не задан'
+})
+const imagePlacementLabel=computed(()=>imageMode.value==='overlay'
+ ? `${imageLayer.value==='front'?'Перед текстом':'За текстом'}${fmt.value.placement?.zIndex===undefined?'':` · ${fmt.value.placement.zIndex}`}`
+ : imageMode.value==='floating'?'Обтекание':'')
+const unitName=computed(()=>displayName(node.value))
+const unitDescription=computed(()=>collapsed.value?`Свёрнуто${childCount.value?` · ${childCount.value}`:''}`:firstLabel.value)
+function slotLabel(slot){
+ return `Добавить в ${slot.label}`
+}
+const browserImageSrc=computed(()=>{
+ const key=node.value.src||''
+ const src=props.root.assets?.[key.replace(/^asset:/,'')]||key
  return /^(https?:\/\/|data:image\/(png|jpeg);base64,)/i.test(src)?src:null
 })
 const firstLabel=computed(()=>{if(kind.value==='for')return `${node.value.as||'item'} in ${node.value.each||'…'}`;if(kind.value==='include')return node.value.ref||'Не задан фрагмент';return ''})
 </script>
 <template>
- <div class="visual-unit" :class="[`u-${kind}`,{'unit-selected':samePath(selected,path)}]" :style="[(['container','image','table'].includes(kind)?visualDimensions:{}),tablePreviewStyle]" @click="select">
+ <div class="visual-unit" :class="[`u-${kind}`,{'unit-selected':samePath(selected,path),'unit-is-collapsed':collapsed}]" :style="[(['container','image','table'].includes(kind)?visualDimensions:{}),tablePreviewStyle]" @click="select">
   <div class="unit-bar" :draggable="dragEnabled" @dragstart="start" @dragend="stop">
-   <span class="unit-grip" title="Перетащить Unit">⠿</span>
-   <div class="unit-identity">
-    <strong class="unit-label">{{displayName(node)}}</strong>
-    <small v-if="firstLabel" class="unit-subtitle">{{firstLabel}}</small>
+   <span v-if="dragEnabled" class="unit-grip" title="Перетащить Unit" aria-hidden="true">⠿</span>
+   <div class="unit-identity" :title="[unitName,unitDescription].filter(Boolean).join(' · ')">
+    <strong class="unit-label">{{unitName}}</strong>
+    <small v-if="unitDescription" class="unit-subtitle">{{unitDescription}}</small>
    </div>
-   <span class="unit-type">{{kind}}</span>
-   <div class="unit-actions" @pointerdown.stop @mousedown.stop>
-    <template v-if="!readOnly && dragEnabled">
-     <button type="button" class="unit-move-button" title="Переместить выше" aria-label="Переместить выше" @click.stop="emit('reorder',{path,delta:-1})">↑</button>
-     <button type="button" class="unit-move-button" title="Переместить ниже" aria-label="Переместить ниже" @click.stop="emit('reorder',{path,delta:1})">↓</button>
-    </template>
-    <button type="button" class="unit-action-button" :title="collapsed?'Развернуть Unit':'Свернуть Unit'" :aria-label="collapsed?'Развернуть Unit':'Свернуть Unit'" :aria-expanded="!collapsed" @click="toggleCollapse">{{collapsed?'▸':'▾'}}</button>
-    <button v-if="!readOnly && dragEnabled" type="button" class="unit-action-button unit-delete-button" title="Удалить Unit (с подтверждением)" aria-label="Удалить Unit" @click="requestDelete">✕</button>
-   </div>
+   <button type="button" class="unit-more" :title="`Действия · ${unitName}`" :aria-label="`Действия · ${unitName}`"
+    aria-haspopup="true" aria-controls="canvas-unit-actions" aria-expanded="false"
+    @pointerdown.stop @mousedown.stop @click="showActions">⋯</button>
   </div>
-  <div v-if="collapsed" class="unit-collapsed-summary" @click.stop="select">Свернуто<span v-if="childCount"> · {{childCount}} вложенных элементов</span></div>
-  <p v-if="!collapsed && kind==='paragraph'" class="render-paragraph" :style="{textAlign:fmt.align||'left',marginTop:`${fmt.spaceBeforeMm||0}mm`,marginBottom:`${fmt.spaceAfterMm||0}mm`,textIndent:`${fmt.firstLineIndentMm||0}mm`}"><span v-for="(run,i) in unitText" :key="i" :style="htmlStyle(run.style)">{{displayRun(run)}}</span><span v-if="!unitText.length" class="muted">Пустой абзац</span></p>
+  <p v-if="!collapsed && kind==='paragraph'" class="render-paragraph"
+   :style="{textAlign:fmt.align||'left',marginTop:`${fmt.spaceBeforeMm||0}mm`,marginBottom:`${fmt.spaceAfterMm||0}mm`,textIndent:`${fmt.firstLineIndentMm||0}mm`}">
+   <span v-for="(run,i) in unitText" :key="i" :style="run.style"><template v-for="(part,j) in run.parts" :key="j"><span v-if="part.expression" class="canvas-field" :title="part.expression">{{part.text}}</span><template v-else>{{part.text}}</template></template></span>
+   <span v-if="!unitText.length" class="muted">Пустой абзац</span>
+  </p>
   <div v-else-if="!collapsed && kind==='image'" class="image-unit">
-   <img v-if="browserImageSrc" :src="browserImageSrc" alt="Изображение Unit" class="image-unit-preview" loading="lazy" @error="e=>e.target.style.display='none'"/>
-   <div v-else class="image-placeholder">▧</div>
-   <small class="image-unit-source">{{node.src||'Источник изображения не задан'}}</small>
-   <div class="image-placement-badges"><span>{{imageMode}}</span><span v-if="imageMode!=='inline'">{{imageAnchor}}</span><span v-if="imageMode!=='inline'">{{imageLayer==='front'?'Перед текстом':'За текстом'}}</span></div>
+   <img v-if="browserImageSrc" :key="browserImageSrc" :src="browserImageSrc" alt="" class="image-unit-preview" loading="lazy" @error="e=>e.target.style.display='none'"/>
+   <div v-else class="image-placeholder" aria-hidden="true">▧</div>
+   <div class="image-unit-caption">
+    <small class="image-unit-source" :title="imageSourceLabel">{{imageSourceLabel}}</small>
+    <small v-if="imagePlacementLabel" :title="`${imagePlacementLabel} · ${imageAnchor}`">{{imagePlacementLabel}}</small>
+   </div>
   </div>
-  <div v-else-if="!collapsed && kind==='include'" class="special-unit">↳ Подключаемый фрагмент · {{node.ref||'не указан'}}<small>Содержимое загружается сервером при resolve</small></div>
-  <div v-else-if="!collapsed && kind==='list'" class="list-unit"><div class="slot-heading">Список · {{node.items?.length||0}} элементов</div><component :is="node.kind==='ordered'?'ol':'ul'"><li v-for="(item,i) in (node.items||[])" :key="i">{{typeof item==='string'?item:(item?.value||item?.content?.map(r=>r.value||'').join('')||JSON.stringify(item))}}</li></component></div>
+  <div v-else-if="!collapsed && kind==='list'" class="list-unit">
+   <component :is="node.kind==='ordered'?'ol':'ul'" v-if="node.items?.length">
+    <li v-for="(item,i) in node.items" :key="i">{{typeof item==='string'?item:(item?.value||item?.content?.map(r=>r.value||'').join('')||JSON.stringify(item))}}</li>
+   </component>
+   <small v-else class="unit-empty">Пустой список</small>
+  </div>
   <div v-if="canResize && !collapsed" class="resize-edge resize-right" title="Изменить ширину" @pointerdown.stop.prevent="beginResize($event,'widthMm')"></div>
  <div v-if="canResize && !collapsed && kind!=='table'" class="resize-edge resize-bottom" title="Изменить высоту" @pointerdown.stop.prevent="beginResize($event,'heightMm')"></div>
  <div v-if="resizeState" class="resize-hint">{{resizeHint}}</div>
  <div v-if="slots.length" v-show="!collapsed" class="unit-slots" :class="{'unit-horizontal':kind==='container'&&fmt.direction==='horizontal','unit-table-grid':kind==='table'}">
    <div v-for="slot in slots" :key="slot.path.join('/')" class="visual-slot" :style="kind==='row'?rowGridStyle:{}" :class="{'slot-row':kind==='row','slot-table-rows':kind==='table','slot-branch':kind==='if'}">
-    <div v-if="kind==='if'||kind==='for'||kind==='table'||kind==='row'||kind==='cell'" class="slot-heading">{{slot.label}}</div>
+    <div v-if="kind==='if'" class="slot-heading" :title="slot.label">{{slot.label}}</div>
     <template v-for="(child,i) in (getAt(root,slot.path)||[])" :key="`${slot.path.join('/')}:${i}`">
      <!-- A row owns ONE `cells` slot; its children must be rendered as columns,
           not as vertical children of that slot. DnD markers remain inside each track. -->
      <div v-if="kind==='row'" class="table-cell-track" :style="cellSpanStyle(child)">
-      <div class="unit-drop" :class="{highlight:dropKey===`${slot.path.join('/')}:${i}`}" @dragover="over($event,`${slot.path.join('/')}:${i}`)" @dragleave="dropKey=''" @drop="accept($event,slot.path,i)"></div>
+      <div v-if="!readOnly" class="unit-drop" :class="{highlight:dropKey===`${slot.path.join('/')}:${i}`}" @dragover="over($event,`${slot.path.join('/')}:${i}`)" @dragleave="dropKey=''" @drop="accept($event,slot.path,i)"></div>
       <VisualUnit :root="root" :path="[...slot.path,i]" :selected="selected" :read-only="readOnly" :armed-kind="armedKind" :zoom="zoom" :depth="depth+1" @select="emit('select',$event)" @insert="emit('insert',$event)" @insert-kind="emit('insert-kind',$event)" @resize="emit('resize',$event)" @reorder="emit('reorder',$event)" @transfer="emit('transfer',$event)" @drag-start="emit('drag-start',$event)" @drag-end="emit('drag-end')" @delete-unit="emit('delete-unit',$event)"/>
      </div>
      <template v-else>
-      <div class="unit-drop" :class="{highlight:dropKey===`${slot.path.join('/')}:${i}`}" @dragover="over($event,`${slot.path.join('/')}:${i}`)" @dragleave="dropKey=''" @drop="accept($event,slot.path,i)"></div>
+      <div v-if="!readOnly" class="unit-drop" :class="{highlight:dropKey===`${slot.path.join('/')}:${i}`}" @dragover="over($event,`${slot.path.join('/')}:${i}`)" @dragleave="dropKey=''" @drop="accept($event,slot.path,i)"></div>
       <VisualUnit :root="root" :path="[...slot.path,i]" :selected="selected" :read-only="readOnly" :armed-kind="armedKind" :zoom="zoom" :depth="depth+1" @select="emit('select',$event)" @insert="emit('insert',$event)" @insert-kind="emit('insert-kind',$event)" @resize="emit('resize',$event)" @reorder="emit('reorder',$event)" @transfer="emit('transfer',$event)" @drag-start="emit('drag-start',$event)" @drag-end="emit('drag-end')" @delete-unit="emit('delete-unit',$event)"/>
      </template>
     </template>
-    <div class="unit-drop final" :class="{highlight:dropKey===slot.path.join('/')+':end'}" @dragover="over($event,slot.path.join('/')+':end')" @dragleave="dropKey=''" @drop="accept($event,slot.path,(getAt(root,slot.path)||[]).length)"></div>
-    <button v-if="!readOnly" class="visual-add" @click.stop="chooseInsert($event,slot.path,(getAt(root,slot.path)||[]).length)">+ {{slot.label}}</button>
+    <div v-if="!readOnly" class="unit-drop final" :class="{highlight:dropKey===slot.path.join('/')+':end'}"
+     @dragover="over($event,slot.path.join('/')+':end')" @dragleave="dropKey=''" @drop="accept($event,slot.path,(getAt(root,slot.path)||[]).length)">
+     <button type="button" class="visual-add" :title="slotLabel(slot)" :aria-label="slotLabel(slot)"
+      @click.stop="chooseInsert($event,slot.path,(getAt(root,slot.path)||[]).length)">
+      <span aria-hidden="true">+</span><span v-if="!getAt(root,slot.path)?.length && kind!=='if'" class="visual-add-label">{{slot.label}}</span>
+     </button>
+    </div>
    </div>
   </div>
  </div>

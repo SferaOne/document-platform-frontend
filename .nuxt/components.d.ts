@@ -14,10 +14,13 @@ type HydrationStrategies = {
 type LazyComponent<T> = DefineComponent<HydrationStrategies, {}, {}, {}, {}, {}, {}, { hydrated: () => void }> & T
 
 
+export const CanvasUnitActions: typeof import("../components/CanvasUnitActions.vue")['default']
 export const DocumentCanvas: typeof import("../components/DocumentCanvas.vue")['default']
+export const LivePdfPreview: typeof import("../components/LivePdfPreview.vue")['default']
 export const NodeTree: typeof import("../components/NodeTree.vue")['default']
 export const PropertyForm: typeof import("../components/PropertyForm.vue")['default']
 export const PropertyInspector: typeof import("../components/PropertyInspector.vue")['default']
+export const TextTemplateEditor: typeof import("../components/TextTemplateEditor.vue")['default']
 export const UnitPalette: typeof import("../components/UnitPalette.vue")['default']
 export const UnitPicker: typeof import("../components/UnitPicker.vue")['default']
 export const UnitTree: typeof import("../components/UnitTree.vue")['default']
@@ -45,10 +48,13 @@ export const Head: typeof import("../node_modules/.pnpm/nuxt@3.21.11_@oxc-projec
 export const Html: typeof import("../node_modules/.pnpm/nuxt@3.21.11_@oxc-project+types@0.143.0_@vue+compiler-sfc@3.5.45_bare-buffer@3.7.1_cac@_55e3b61bbc97765e0309ca30792f9bba/node_modules/nuxt/dist/head/runtime/components")['Html']
 export const Body: typeof import("../node_modules/.pnpm/nuxt@3.21.11_@oxc-project+types@0.143.0_@vue+compiler-sfc@3.5.45_bare-buffer@3.7.1_cac@_55e3b61bbc97765e0309ca30792f9bba/node_modules/nuxt/dist/head/runtime/components")['Body']
 export const NuxtIsland: typeof import("../node_modules/.pnpm/nuxt@3.21.11_@oxc-project+types@0.143.0_@vue+compiler-sfc@3.5.45_bare-buffer@3.7.1_cac@_55e3b61bbc97765e0309ca30792f9bba/node_modules/nuxt/dist/app/components/nuxt-island")['default']
+export const LazyCanvasUnitActions: LazyComponent<typeof import("../components/CanvasUnitActions.vue")['default']>
 export const LazyDocumentCanvas: LazyComponent<typeof import("../components/DocumentCanvas.vue")['default']>
+export const LazyLivePdfPreview: LazyComponent<typeof import("../components/LivePdfPreview.vue")['default']>
 export const LazyNodeTree: LazyComponent<typeof import("../components/NodeTree.vue")['default']>
 export const LazyPropertyForm: LazyComponent<typeof import("../components/PropertyForm.vue")['default']>
 export const LazyPropertyInspector: LazyComponent<typeof import("../components/PropertyInspector.vue")['default']>
+export const LazyTextTemplateEditor: LazyComponent<typeof import("../components/TextTemplateEditor.vue")['default']>
 export const LazyUnitPalette: LazyComponent<typeof import("../components/UnitPalette.vue")['default']>
 export const LazyUnitPicker: LazyComponent<typeof import("../components/UnitPicker.vue")['default']>
 export const LazyUnitTree: LazyComponent<typeof import("../components/UnitTree.vue")['default']>

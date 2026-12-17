@@ -9,3 +9,12 @@ test('image placement controls are exposed without changing current nodes',()=>{
  assert.equal(readProperty(updated,['format','placement','layer']),'behind');
  assert.equal(node.format.placement,undefined);
 });
+
+test('overlay defaults to the preceding paragraph and preserves an existing explicit anchor',()=>{
+ const node={type:'image',src:'stamp.png',format:{widthMm:30}}
+ const mode=['format','placement','mode']
+ const overlay=setProperty(node,mode,'overlay')
+ assert.deepEqual(overlay.format.placement,{mode:'overlay',anchor:'paragraph',layer:'front',wrap:'none'})
+ const positioned=setProperty(node,['format','placement','anchor'],'page')
+ assert.equal(setProperty(positioned,mode,'overlay').format.placement.anchor,'page')
+})

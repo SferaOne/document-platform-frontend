@@ -1,16 +1,34 @@
 <script setup>
-import { templatesApi, ApiError } from '../lib/api.mjs'
+import LivePdfPreview from '../components/LivePdfPreview.vue'
+import { templatesApi, ApiError, request } from '../lib/api.mjs'
 import {copy, initialPayload, factories, getAt,replaceAt,removeAt,moveAt,appendAt} from '../lib/model.mjs'
 import {getChildSlots,insertUnit,relocate,removeUnit,slotContext,unitKind} from '../lib/units.mjs'
 import {placeSelected,resizeUnit,resizeTable} from '../lib/palette.mjs'
 import {availableWidthForNode} from '../lib/table-layout.mjs'
+import {startTextPayload, templateFormats} from '../lib/text-formats.mjs'
 const templates=ref([]),selectedId=ref(''), selectedPath=ref(['layout']), payload=ref(initialPayload())
 const template=ref(null),draftRevision=ref(0),versions=ref([]),busy=ref(false),busyAction=ref(''),message=ref(''),error=ref('')
+const livePreview=ref(false),previewSession=ref(0)
 const dirty=ref(false),previewUrl=ref(''),diagnostics=ref(null),activeTab=ref('layout'),pdfTab=ref(false),readOnly=ref(false)
 const panelJson=ref(''),panelJsonError=ref(''),newCode=ref(''),newName=ref(''),publishComment=ref(''),actor=ref('editor')
 const node=computed(()=>getAt(payload.value,selectedPath.value))
 const selectedAvailableWidthMm=computed(()=>availableWidthForNode(payload.value,selectedPath.value))
-const picker=ref(null), dragging=ref(null), armedKind=ref('')
+const picker=ref(null), dragging=ref(null), armedKind=ref(''), paletteDragging=ref(false)
+const newFormat=ref('json'), resolvedSource=ref(null), conversionWarnings=ref([])
+const activeFormat=computed(()=>templateFormats.find(format=>format.id===(payload.value.format||'json')))
+const textMode=computed(()=>activeFormat.value.id!=='json')
+const resolvedDocument=computed(()=>textMode.value && resolvedSource.value!==null
+ ? {format:activeFormat.value.id,source:resolvedSource.value}
+ : null)
+const cachedModes=new Map()
+const latestJsonVersion=computed(()=>versions.value.find(version=>(version.format||'json')==='json'))
+const jsonLayoutInput=ref(null)
+const tabs=computed(()=>[
+ ...(textMode.value
+   ? [{id:'source',name:'Исходник'},{id:'data',name:'Данные'},{id:'resources',name:'Фрагменты Jinja'},{id:'meta',name:'Meta'}]
+   : [{id:'layout',name:'Layout'},...fields.map(field=>({id:field.key,name:field.title}))]),
+ {id:'preview',name:'PDF'}
+])
 // Workspace UI state is independent of the persisted template payload.
 const sidebarVisible=ref(true), treeVisible=ref(true), inspectorVisible=ref(true)
 const zoom=ref(100)
@@ -69,12 +87,91 @@ const activeVersion=computed(()=>versions.value.find(v=>String(v.id)===String(te
 const paperMode=computed(()=>payload.value.canvas?.orientation||'portrait')
 const isRoot=computed(()=>selectedPath.value.length===1)
 const fields=[{key:'canvas',title:'Canvas'},{key:'data',title:'Данные'},{key:'resources',title:'Фрагменты'},{key:'meta',title:'Meta'},{key:'style',title:'Style'},{key:'assets',title:'Assets'}]
-async function run(action,fn){busy.value=true;busyAction.value=action;error.value='';message.value='';try{return await fn()}catch(e){error.value=e instanceof ApiError?`HTTP ${e.status}: ${e.message}`:(e?.message||String(e));return undefined}finally{busy.value=false;busyAction.value=''}}
+async function run(action,fn){
+ busy.value=true
+ busyAction.value=action
+ error.value=''
+ message.value=''
+ try{return await fn()}
+ catch(e){
+  const legacy=e instanceof ApiError && (
+   (action==='convert' && e.status===404) ||
+   (textMode.value && e.status===422 && e.detail?.code==='TEMPLATE_PAYLOAD_INVALID' && e.message.includes('layout object required'))
+  )
+  error.value=legacy?'Подключён backend старой версии. Для PMD и Typst запустите обновлённый Document Platform.':
+   e instanceof ApiError?`HTTP ${e.status}: ${e.message}`:(e?.message||String(e))
+ }finally{busy.value=false;busyAction.value=''}
+}
 async function loadTemplates(){await run('list',async()=>{templates.value=await templatesApi.list()})}
 function resetPreview(){if(previewUrl.value){URL.revokeObjectURL(previewUrl.value);previewUrl.value=''}}
 async function choose(id){if(dirty.value && !confirm('Изменения черновика не сохранены. Продолжить?'))return
- await run('load',async()=>{const [t,d,v]=await Promise.all([templatesApi.get(id),templatesApi.draft(id),templatesApi.versions(id)]);selectedId.value=id;template.value=t;payload.value=copy(d.payload);draftRevision.value=d.revision;versions.value=v;selectedPath.value=['layout'];picker.value=null;dragging.value=null;armedKind.value='';dirty.value=false;diagnostics.value=null;resetPreview();activeTab.value='layout';readOnly.value=false})}
-function touch(next){payload.value=next;dirty.value=true;diagnostics.value=null;resetPreview()}
+ await run('load',async()=>{const [t,d,v]=await Promise.all([templatesApi.get(id),templatesApi.draft(id),templatesApi.versions(id)]);selectedId.value=id;template.value=t;draftRevision.value=d.revision;versions.value=v;selectedPath.value=['layout'];picker.value=null;dragging.value=null;armedKind.value='';dirty.value=false;diagnostics.value=null;resetPreview();setPayloadMode(d.payload);readOnly.value=false})}
+function touch(next){payload.value=next;dirty.value=true;diagnostics.value=null;resolvedSource.value=null;resetPreview()}
+function setPayloadMode(next) {
+ previewSession.value++
+ cachedModes.clear()
+ conversionWarnings.value=[]
+ payload.value=copy(next)
+ resolvedSource.value=null
+ diagnostics.value=null
+ activeTab.value=textMode.value?'source':'layout'
+}
+async function selectFormat(event) {
+ const from=activeFormat.value.id
+ const format=event.target.value
+ event.target.value=from
+ if(readOnly.value||busy.value||format===from)return
+ const previous=payload.value
+ const stored=cachedModes.get(format)
+ if(!stored && from!=='json'){
+  error.value='Для смены формата откройте JSON Layout этого шаблона или создайте шаблон нужного формата.'
+  return
+ }
+ await run('convert',async()=>{
+  const result=stored
+   ? {...stored,payload:{...copy(stored.payload),data:copy(previous.data||{}),meta:copy(previous.meta||{})}}
+   : await templatesApi.convert(previous,format)
+  cachedModes.set(from,{payload:copy(previous),warnings:conversionWarnings.value})
+  conversionWarnings.value=result.warnings||[]
+  touch(result.payload)
+  selectedPath.value=['layout']
+  activeTab.value=textMode.value?'source':'layout'
+  message.value=stored?'Черновик формата восстановлен.':
+   'Структура текущего отчёта перенесена. Проверьте результат перед сохранением черновика.'
+ })
+}
+function requestReconversion(){
+ if(cachedModes.has('json')||latestJsonVersion.value)void reconvertFromJson()
+ else jsonLayoutInput.value?.click()
+}
+async function reconvertFromFile(event){
+ const file=event.target.files?.[0]
+ event.target.value=''
+ if(file)await reconvertFromJson(file)
+}
+async function reconvertFromJson(file){
+ if(readOnly.value||busy.value||!textMode.value)return
+ const cachedJson=cachedModes.get('json')?.payload
+ const version=latestJsonVersion.value
+ const base=file?.name||(cachedJson?'JSON Layout текущего сеанса':`JSON Layout версии v${version.number}`)
+ if(!confirm(`Заменить исходник черновика результатом конвертации из «${base}»?`))return
+ await run('convert',async()=>{
+  const current=payload.value
+  const json=file?JSON.parse(await file.text()):(cachedJson||(await templatesApi.version(selectedId.value,version.number)).payload)
+  const result=await templatesApi.convert(json,activeFormat.value.id)
+  const draft={...result.payload,data:copy(current.data||{}),meta:copy(current.meta||{})}
+  if(current.resources)draft.resources=copy(current.resources)
+  cachedModes.set('json',{payload:copy(json),warnings:[]})
+  conversionWarnings.value=result.warnings||[]
+  touch(draft)
+  selectedPath.value=['layout']
+  activeTab.value='source'
+  message.value='Исходник черновика обновлён из JSON Layout. Проверьте PDF перед сохранением.'
+ })
+}
+function editSource(source) {
+ if(!readOnly.value&&!busy.value)touch({...payload.value,source})
+}
 function replaceNode(next){touch(replaceAt(payload.value,selectedPath.value,next))}
 function appendNode(kind){
  if(readOnly.value)return
@@ -108,16 +205,67 @@ function moveNode(delta){if(readOnly.value||!Number.isInteger(selectedPath.value
 async function save(){if(!selectedId.value)return;await run('save',async()=>{const d=await templatesApi.save(selectedId.value,draftRevision.value,payload.value);draftRevision.value=d.revision;payload.value=copy(d.payload);dirty.value=false;message.value=`Черновик сохранён (revision ${draftRevision.value})`})}
 async function publish(){if(dirty.value){error.value='Сначала сохраните черновик';return}if(!confirm('Создать новую неизменяемую опубликованную версию?'))return
  await run('publish',async()=>{const version=await templatesApi.publish(selectedId.value,draftRevision.value,publishComment.value,actor.value);[template.value,versions.value]=await Promise.all([templatesApi.get(selectedId.value),templatesApi.versions(selectedId.value)]);message.value=`Опубликована версия ${version.number}`})}
-async function validate(){await run('validate',async()=>{diagnostics.value=await templatesApi.preview(payload.value,{},'validate');message.value=diagnostics.value.valid?'Валидация пройдена':`Найдено ошибок: ${diagnostics.value.issues?.length||0}`})}
-async function resolve(){await run('resolve',async()=>{const result=await templatesApi.preview(payload.value,{},'resolve');const blob=new Blob([JSON.stringify(result,null,2)],{type:'application/json'});downloadBlob(blob,'resolved-layout.json');message.value='Resolved Layout сохранён'})}
-async function render(format){await run(`render-${format}`,async()=>{const blob=await templatesApi.preview(payload.value,{},`render/${format}`,true);if(format==='pdf'){resetPreview();previewUrl.value=URL.createObjectURL(blob);pdfTab.value=true;activeTab.value='preview'}else downloadBlob(blob,`${template.value?.code||'draft'}.docx`);message.value=`${format.toUpperCase()} сформирован из текущего редактора без публикации`})}
+async function validate(){
+ await run('validate',async()=>{
+  diagnostics.value=resolvedDocument.value
+   ? await templatesApi.validateSource(resolvedDocument.value)
+   : await templatesApi.preview(payload.value,{},'validate')
+  message.value=diagnostics.value.valid?'Валидация пройдена':`Найдено ошибок: ${diagnostics.value.issues?.length||0}`
+ })
+}
+async function resolve(){await run('resolve',async()=>{
+ const result=await templatesApi.preview(payload.value,{},'resolve')
+ if(textMode.value){
+  editResolved(result.source)
+  switchTab('source')
+  return
+ }
+ const blob=new Blob([JSON.stringify(result,null,2)],{type:'application/json'})
+ downloadBlob(blob,'resolved-layout.json')
+ message.value='Resolved Layout сохранён'
+})}
+function editResolved(source) {
+ resolvedSource.value=source
+ diagnostics.value=null
+ resetPreview()
+}
+async function loadSource(file){
+ if(busy.value||!file)return
+ const extension=activeFormat.value.extension
+ await run('open-source',async()=>{
+  if(!file.name.toLowerCase().endsWith(`.${extension}`))throw Error(`Выберите файл .${extension}`)
+  const source=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer())
+  if(!source.trim())throw Error('Файл пуст')
+  editResolved(source)
+ })
+}
+function downloadSource(){
+ if(!resolvedSource.value)return
+ downloadBlob(new Blob([resolvedSource.value],{type:'text/plain;charset=utf-8'}),`${template.value?.code||'draft'}.${activeFormat.value.extension}`)
+}
+function toggleLivePreview(){
+ livePreview.value=!livePreview.value
+ if(livePreview.value && activeTab.value==='preview') switchTab(textMode.value?'source':'layout')
+}
+async function render(format){
+ if(busy.value)return
+ await run(`render-${format}`,async()=>{
+  const resolved=resolvedDocument.value
+  const blob=resolved ? await templatesApi.exportSource(resolved,format)
+   : await templatesApi.preview(payload.value,{},`render/${format}`,true)
+  if(format==='pdf'){
+   resetPreview();previewUrl.value=URL.createObjectURL(blob);pdfTab.value=true;activeTab.value='preview'
+  }else downloadBlob(blob,`${template.value?.code||'draft'}.${format}`)
+  message.value=`${format.toUpperCase()} сформирован из ${resolved?'готового документа':'открытого шаблона'}`
+ })
+}
 function downloadBlob(blob,name){const link=document.createElement('a');const url=URL.createObjectURL(blob);link.href=url;link.download=name;document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),5000)}
-async function create(){if(!newCode.value||!newName.value){error.value='Укажите код и название';return}await run('create',async()=>{const t=await templatesApi.create(newCode.value,newName.value,'',initialPayload());newCode.value='';newName.value='';templates.value=await templatesApi.list();await choose(t.id);message.value='Шаблон создан'})}
+async function create(){if(!newCode.value||!newName.value){error.value='Укажите код и название';return}await run('create',async()=>{const t=await templatesApi.create(newCode.value,newName.value,'',newFormat.value==='json'?initialPayload():startTextPayload(newFormat.value));newCode.value='';newName.value='';templates.value=await templatesApi.list();await choose(t.id);message.value='Шаблон создан'})}
 function setCanvas(path,value){const next=copy(payload.value);next.canvas??={};let current=next.canvas;for(let i=0;i<path.length-1;i++){if(!current[path[i]] || typeof current[path[i]]!=='object')current[path[i]]={};current=current[path[i]]}current[path.at(-1)]=value;touch(next)}
 function setJsonPanel(key){panelJson.value=JSON.stringify(payload.value[key]||{},null,2);panelJsonError.value=''}
 function applyJsonPanel(key){try{const parsed=JSON.parse(panelJson.value);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw Error('Требуется JSON-объект');const next=copy(payload.value);next[key]=parsed;touch(next);panelJsonError.value='';message.value='Изменение применено к локальному черновику'}catch(e){panelJsonError.value=e.message}}
 function switchTab(tab){activeTab.value=tab;if(fields.some(f=>f.key===tab))setJsonPanel(tab)}
-async function showVersion(v){await run('version',async()=>{const result=await (await import('../lib/api.mjs')).request(`templates/${selectedId.value}/versions/${v.number}`);if(dirty.value&&!confirm('Заменить несохранённые изменения для просмотра версии?'))return;payload.value=copy(result.payload);readOnly.value=true;dirty.value=false;selectedPath.value=['layout'];resetPreview();message.value=`Просмотр версии ${v.number} (только чтение). Вернуться к черновику можно через «Загрузить черновик»`})}
+async function showVersion(v){await run('version',async()=>{const result=await request(`templates/${selectedId.value}/versions/${v.number}`);if(dirty.value&&!confirm('Заменить несохранённые изменения для просмотра версии?'))return;setPayloadMode(result.payload);readOnly.value=true;dirty.value=false;selectedPath.value=['layout'];resetPreview();message.value=`Просмотр версии ${v.number} (только чтение). Вернуться к черновику можно через «Загрузить черновик»`})}
 async function loadDraft(){await choose(selectedId.value)}
 onMounted(()=>{
  try {const ui=JSON.parse(localStorage.getItem('document-visual-editor.ui')||'{}');
@@ -139,24 +287,47 @@ onBeforeUnmount(resetPreview)
    <div class="top-actions"><span v-if="selectedId" class="top-current" :title="template?.code">{{currentName}}</span><span v-if="dirty" class="unsaved">● Не сохранено</span><span v-if="readOnly" class="tag">Только чтение</span><button class="btn subtle" :disabled="busy" @click="loadTemplates" title="Обновить список">↻</button><button class="btn" :disabled="busy||!selectedId||readOnly||!dirty" @click="save">Сохранить</button><button class="btn primary" :disabled="busy||!selectedId||dirty||readOnly" @click="publish">Опубликовать</button></div>
   </header>
   <div class="layout" :class="{'without-sidebar':!sidebarVisible}">
-   <aside v-if="sidebarVisible" class="sidebar"><div class="sidebar-heading">Шаблоны <span class="count">{{templates.length}}</span><button class="toolbar-icon" title="Скрыть сайдбар" @click="sidebarVisible=false">‹</button></div><div class="new-template"><input v-model="newCode" placeholder="Код шаблона" aria-label="Код"/><input v-model="newName" placeholder="Название" aria-label="Название"/><button class="mini primary full" :disabled="busy" @click="create">+ Создать шаблон</button></div><div class="template-list"><button v-for="t in templates" :key="t.id" class="template-item" :class="{selected:selectedId===t.id}" @click="choose(t.id)"><strong>{{t.name}}</strong><small>{{t.code}}</small><span class="dot" :class="{'dot-live':t.activeVersionId}"/></button></div><div class="side-footer">PostgreSQL · REST API</div></aside>
+   <aside v-if="sidebarVisible" class="sidebar"><div class="sidebar-heading">Шаблоны <span class="count">{{templates.length}}</span><button class="toolbar-icon" title="Скрыть сайдбар" @click="sidebarVisible=false">‹</button></div><div class="new-template"><input v-model="newCode" placeholder="Код шаблона" aria-label="Код"/><input v-model="newName" placeholder="Название" aria-label="Название"/><select v-model="newFormat" aria-label="Формат нового шаблона"><option v-for="format in templateFormats" :key="format.id" :value="format.id">{{format.label}}</option></select><button class="mini primary full" :disabled="busy" @click="create">+ Создать шаблон</button></div><div class="template-list"><button v-for="t in templates" :key="t.id" :disabled="busy" class="template-item" :class="{selected:selectedId===t.id}" @click="choose(t.id)"><strong>{{t.name}}</strong><small>{{t.code}}</small><span class="dot" :class="{'dot-live':t.activeVersionId}"/></button></div><div class="side-footer">PostgreSQL · REST API</div></aside>
    <main class="workspace" v-if="selectedId">
-    <div class="workspace-header compact-workspace-header"><div class="document-identity"><span class="eyebrow" :title="template?.code">{{template?.code}}</span><span class="muted small">Черновик r{{draftRevision}} · v{{activeVersion?.number||'—'}}</span></div><div class="workspace-actions"><button class="btn subtle" :disabled="busy" @click="validate">Проверить</button><button class="btn subtle" :disabled="busy" @click="resolve">Resolve</button><button class="btn primary" :disabled="busy" @click="render('pdf')">PDF</button><button class="btn subtle" :disabled="busy" @click="render('docx')">DOCX ↓</button></div></div>
+    <div class="workspace-header compact-workspace-header" :class="{'text-workspace-header':textMode}"><div class="document-identity"><span class="eyebrow" :title="template?.code">{{template?.code}}</span><span class="muted small">Черновик r{{draftRevision}} · v{{activeVersion?.number||'—'}}</span></div><div class="workspace-actions"><label>Формат <select aria-label="Формат" :value="activeFormat.id" :disabled="readOnly||busy" @change="selectFormat"><option v-for="format in templateFormats" :key="format.id" :value="format.id">{{format.label}}</option></select></label><template v-if="textMode && !readOnly"><input ref="jsonLayoutInput" type="file" accept=".json,application/json" hidden @change="reconvertFromFile"><button class="btn subtle" :disabled="busy" @click="requestReconversion">Повторить конвертацию из JSON</button></template><button class="btn subtle" :disabled="busy" @click="validate">Проверить</button><button class="btn subtle" :disabled="busy" @click="resolve">{{textMode?'Развернуть шаблон':'Resolve'}}</button><button class="btn subtle live-preview-toggle" type="button" :aria-pressed="livePreview" aria-label="Автопредпросмотр PDF" @click="toggleLivePreview">Live PDF</button><button class="btn primary" :disabled="busy" @click="render('pdf')">PDF</button><button class="btn subtle" :disabled="busy" @click="render('docx')">DOCX ↓</button><button v-if="textMode" class="btn subtle" :disabled="busy" @click="render('html')">HTML ↓</button><button v-if="textMode" class="btn subtle" :disabled="busy" @click="render('xlsx')">XLSX ↓</button></div></div>
     <div v-if="error" class="alert error"><strong>Ошибка:</strong> {{error}} <button @click="error=''">×</button></div><div v-if="message" class="alert ok">{{message}}</div>
-    <div class="tabbar"><button v-for="tab in [{id:'layout',name:'Layout'},{id:'canvas',name:'Canvas'},{id:'data',name:'Данные'},{id:'resources',name:'Фрагменты'},{id:'meta',name:'Meta'},{id:'style',name:'Style'},{id:'assets',name:'Assets'},{id:'preview',name:'PDF'}]" :key="tab.id" :class="{active:activeTab===tab.id}" @click="switchTab(tab.id)">{{tab.name}}</button></div>
+    <div class="tabbar"><button v-for="tab in tabs" :key="tab.id" :class="{active:activeTab===tab.id}" @click="switchTab(tab.id)">{{tab.name}}</button></div>
+    <div class="workspace-content" :class="{'with-live-preview':livePreview && activeTab!=='preview'}">
+     <div class="workspace-editing">
+    <TextTemplateEditor v-if="activeTab==='source'" :source="payload.source" :resolved="resolvedSource"
+     :format="activeFormat.label" :extension="activeFormat.extension" :read-only="readOnly" :busy="busy" :compact="livePreview"
+     @update:source="editSource" @update:resolved="editResolved" @resolve="resolve"
+     @download="downloadSource" @open="loadSource"/>
+    <details v-if="textMode && conversionWarnings.length" class="conversion-warnings">
+     <summary>Проверить после переноса ({{ conversionWarnings.length }})</summary>
+     <ul>
+      <li v-for="warning in conversionWarnings" :key="warning.code">
+       {{ warning.message }} <code>{{ warning.path }}</code>
+      </li>
+     </ul>
+    </details>
+    <section v-if="textMode && diagnostics && !diagnostics.valid" class="diagnostics">
+     <div v-for="(issue,index) in diagnostics.issues" :key="index" class="issue">
+      <strong>{{issue.code}}</strong><p>{{issue.message}}</p>
+     </div>
+    </section>
     <div v-if="activeTab==='layout'" class="editor-workspace">
-     <UnitPalette :armed-kind="armedKind" :read-only="readOnly" @choose="selectPaletteKind" @insert="insertPaletteSelected"/>
+     <UnitPalette :armed-kind="armedKind" :read-only="readOnly" @choose="selectPaletteKind" @insert="insertPaletteSelected" @drag-state="paletteDragging=$event"/>
      <div class="canvas-toolbar">
       <div class="canvas-toolbar-left"><button class="mini panel-toggle" :aria-pressed="treeVisible" @click="treeVisible=!treeVisible">{{treeVisible?'◀':'▶'}} Структура Units</button><button class="mini" :disabled="readOnly||!armedKind" @click="insertPaletteSelected(armedKind)">+ Вставить {{armedKind||'Unit'}}</button><span v-if="armedKind" class="palette-placement-help">Выбран {{armedKind}} · укажи место на листе</span></div>
       <div class="canvas-toolbar-center"><button class="zoom-button" title="Уменьшить масштаб" :disabled="zoom<=ZOOM_MIN" @click="zoomOut">−</button><input class="zoom-slider" type="range" :min="ZOOM_MIN" :max="ZOOM_MAX" :step="5" :value="zoom" aria-label="Масштаб рабочей области" @input="setZoom($event.target.value)"/><button class="zoom-button" title="Увеличить масштаб" :disabled="zoom>=ZOOM_MAX" @click="zoomIn">+</button><button class="zoom-value" title="Сбросить масштаб до 100%" @click="resetZoom">{{zoomLabel}}</button></div>
       <div class="canvas-toolbar-right"><span class="muted small">Ctrl + колесо · масштаб</span><button class="mini panel-toggle" :aria-pressed="inspectorVisible" @click="inspectorVisible=!inspectorVisible">{{inspectorVisible?'▶':'◀'}} Свойства</button></div>
      </div>
-     <div class="editor-grid" :style="{'grid-template-columns':editorColumns}"><section v-if="treeVisible" class="tree-panel"><div class="panel-title">Структура Units <button class="mini" title="Скрыть структуру" @click="treeVisible=false">×</button></div><UnitTree v-if="payload.layout" :root="payload" :path="['layout']" :selected="selectedPath" :read-only="readOnly" :drag-path="dragging" @select="selectedPath=$event" @insert="requestInsert" @transfer="acceptTransfer" @drag-start="startDrag" @drag-end="endDrag"/><div class="tree-add"><p class="muted small">Выберите компонент в верхней палитре, затем +; перенос за ⠿.</p></div></section><section class="design-panel" @wheel="onCanvasWheel"><DocumentCanvas :payload="payload" :selected="selectedPath" :read-only="readOnly" :zoom="zoom" :armed-kind="armedKind" @select="selectedPath=$event" @insert="requestInsert" @insert-kind="insertAtSlot" @resize="commitResize" @reorder="reorderAt" @transfer="acceptTransfer" @drag-start="startDrag" @drag-end="endDrag" @delete-unit="deleteUnitAt"/></section><section v-if="inspectorVisible" class="props-panel"><div class="panel-title">Свойства Unit <button class="mini" title="Скрыть свойства" @click="inspectorVisible=false">×</button></div><PropertyInspector :node="node" :available-width-mm="selectedAvailableWidthMm" :path="selectedPath" :read-only="readOnly" @change="replaceNode" @remove="removeNode" @move="moveNode" @append="appendNode"/><div v-if="diagnostics" class="diagnostics"><h3>Валидация <span :class="diagnostics.valid?'valid':'invalid'">{{diagnostics.valid?'OK':'Ошибки'}}</span></h3><p class="muted small">{{diagnostics.checkedStage}}</p><div v-for="(issue,i) in diagnostics.issues" :key="i" class="issue"><strong>{{issue.code}}</strong><p>{{issue.message}}</p><code>{{issue.path}}</code></div></div></section></div>
+     <div class="editor-grid" :style="{'grid-template-columns':editorColumns}"><section v-if="treeVisible" class="tree-panel"><div class="panel-title">Структура Units <button class="mini" title="Скрыть структуру" @click="treeVisible=false">×</button></div><UnitTree v-if="payload.layout" :root="payload" :path="['layout']" :selected="selectedPath" :read-only="readOnly" :drag-path="dragging" @select="selectedPath=$event" @insert="requestInsert" @transfer="acceptTransfer" @drag-start="startDrag" @drag-end="endDrag"/><div class="tree-add"><p class="muted small">Выберите компонент в верхней палитре, затем +; перенос за ⠿.</p></div></section><section class="design-panel" @wheel="onCanvasWheel"><DocumentCanvas :drag-active="Boolean(dragging)||paletteDragging" :payload="payload" :selected="selectedPath" :read-only="readOnly" :zoom="zoom" :armed-kind="armedKind" @select="selectedPath=$event" @insert="requestInsert" @insert-kind="insertAtSlot" @resize="commitResize" @reorder="reorderAt" @transfer="acceptTransfer" @drag-start="startDrag" @drag-end="endDrag" @delete-unit="deleteUnitAt"/></section><section v-if="inspectorVisible" class="props-panel"><div class="panel-title">Свойства Unit <button class="mini" title="Скрыть свойства" @click="inspectorVisible=false">×</button></div><PropertyInspector :node="node" :available-width-mm="selectedAvailableWidthMm" :path="selectedPath" :read-only="readOnly" @change="replaceNode" @remove="removeNode" @move="moveNode" @append="appendNode" @preview="render('pdf')"/><div v-if="diagnostics" class="diagnostics"><h3>Валидация <span :class="diagnostics.valid?'valid':'invalid'">{{diagnostics.valid?'OK':'Ошибки'}}</span></h3><p class="muted small">{{diagnostics.checkedStage}}</p><div v-for="(issue,i) in diagnostics.issues" :key="i" class="issue"><strong>{{issue.code}}</strong><p>{{issue.message}}</p><code>{{issue.path}}</code></div></div></section></div>
     </div>
     <div v-else-if="activeTab==='canvas'" class="settings-screen"><div class="settings-card"><h2>Параметры страницы (Canvas)</h2><p class="muted">Canvas хранится отдельно от Layout внутри одного JSONB-снимка.</p><div class="pair"><label>Формат<select :disabled="readOnly" :value="payload.canvas?.size||'A4'" @change="e=>setCanvas(['size'],e.target.value)"><option>A4</option><option>A3</option><option>Letter</option></select></label><label>Ориентация<select :disabled="readOnly" :value="paperMode" @change="e=>setCanvas(['orientation'],e.target.value)"><option value="portrait">Книжная</option><option value="landscape">Альбомная</option></select></label></div><div class="pair"><label v-for="m in ['top','bottom','left','right']" :key="m">{{ ({top:'Сверху',bottom:'Снизу',left:'Слева',right:'Справа'})[m] }} (мм)<input :disabled="readOnly" type="number" min="0" step="0.5" :value="payload.canvas?.margins?.[m+'Mm']??15" @change="e=>setCanvas(['margins',m+'Mm'],Number(e.target.value))"/></label></div></div></div>
-    <div v-else-if="activeTab==='preview'" class="pdf-container"><div v-if="previewUrl" class="pdf-bar"><span>Предпросмотр текущего черновика · PDF</span></div><iframe v-if="previewUrl" :src="previewUrl" title="PDF preview" class="pdf-frame"/><div v-else class="empty-preview">Нажмите «PDF предпросмотр», чтобы увидеть точный результат рендеринга.</div></div>
-    <div v-else class="settings-screen"><div class="settings-card"><h2>{{fields.find(x=>x.key===activeTab)?.title}} · JSON</h2><p class="muted">Редактирование дополнительных управляющих данных без потери неизвестных полей.</p><textarea v-model="panelJson" :disabled="readOnly" spellcheck="false" rows="24" class="code-input"/><div class="action-row"><button class="btn primary" :disabled="readOnly" @click="applyJsonPanel(activeTab)">Применить изменения</button><span v-if="panelJsonError" class="error">{{panelJsonError}}</span></div></div></div>
-    <div class="bottom-panel"><details><summary>Версии и публикация ({{versions.length}})</summary><div class="version-tools"><label>Комментарий к версии<input v-model="publishComment" placeholder="Что изменилось" :disabled="readOnly"/></label><label>Автор<input v-model="actor" :disabled="readOnly"/></label><button class="mini" @click="loadDraft">Загрузить черновик</button></div><div v-for="v in versions" :key="v.id" class="version-item"><span>v{{v.number}} · {{v.createdBy||'—'}} · {{v.comment||'без комментария'}}</span><button class="mini" @click="showVersion(v)">Просмотреть</button></div></details></div>
+    <div v-else-if="activeTab==='preview'" class="pdf-container"><div v-if="previewUrl" class="pdf-bar"><span>Предпросмотр · PDF</span></div><iframe v-if="previewUrl" :src="previewUrl" title="PDF preview" class="pdf-frame"/><div v-else class="empty-preview">Нажмите PDF, чтобы открыть предпросмотр.</div></div>
+    <div v-else-if="activeTab!=='source'" class="settings-screen"><div class="settings-card"><h2>{{fields.find(x=>x.key===activeTab)?.title}} · JSON</h2><p v-if="textMode && activeTab==='resources'" class="muted">Задайте имена фрагментов и их текст в JSON. В шаблоне используйте <code>{% include 'parts/footer.j2' %}</code>. Если фрагмент завершает строку, добавьте <code>\n</code> в конец его значения.</p><textarea v-model="panelJson" :disabled="readOnly" spellcheck="false" rows="24" class="code-input"/><div class="action-row"><button class="btn primary" :disabled="readOnly" @click="applyJsonPanel(activeTab)">Применить изменения</button><span v-if="panelJsonError" class="error">{{panelJsonError}}</span></div></div></div>
+     </div>
+     <LivePdfPreview v-if="livePreview && activeTab!=='preview'" :key="`${previewSession}:${activeFormat.id}`"
+      :payload="payload" :resolved="resolvedDocument" @close="livePreview=false"/>
+    </div>
+    <div class="bottom-panel"><details><summary>Версии и публикация ({{versions.length}})</summary><div class="version-tools"><label>Комментарий к версии<input v-model="publishComment" placeholder="Что изменилось" :disabled="readOnly"/></label><label>Автор<input v-model="actor" :disabled="readOnly"/></label><button class="mini" @click="loadDraft">Загрузить черновик</button></div><div v-for="v in versions" :key="v.id" class="version-item"><span>v{{v.number}} · {{v.format||'json'}} · {{v.createdBy||'—'}} · {{v.comment||'без комментария'}}</span><button class="mini" @click="showVersion(v)">Просмотреть</button></div></details></div>
    </main>
    <main v-else class="empty-workspace"><div class="welcome-icon">▧</div><h1>Редактор шаблонов документов</h1><p>Выберите шаблон слева либо создайте новый. Редактирование работает с черновиками в PostgreSQL. Опубликованные версии неизменяемы.</p><p class="muted">Визуальная схема не заменяет точный рендеринг — используйте PDF предпросмотр.</p></main>
   </div>

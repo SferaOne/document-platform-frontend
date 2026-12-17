@@ -3,7 +3,7 @@ import {copy} from '../lib/model.mjs'
 import {tableWidthMm,scaleColumns,resolvedColumns,tableWidthMode,tableColumnCount} from '../lib/table-layout.mjs'
 import {propertyGroups,readProperty,setProperty,parseNumbers,updateRun,addRun,removeRun,textStyle} from '../lib/property-editor.mjs'
 const props=defineProps({node:{type:Object,required:true},readOnly:{type:Boolean,default:false},availableWidthMm:{type:Number,default:0}})
-const emit=defineEmits(['change'])
+const emit=defineEmits(['change','preview'])
 const groups=computed(()=>propertyGroups(props.node))
 const tableMode=computed(()=>tableWidthMode(props.node))
 const effectiveColumns=computed(()=>{try{return resolvedColumns(props.node,props.availableWidthMm||180)}catch{return []}})
@@ -36,7 +36,12 @@ function edit(field,raw){
   let value=raw
   if(field.type==='number'){
    if(raw===''||raw===null){value=undefined}
-   else {value=Number(raw);if(!Number.isFinite(value)|| (field.min!==undefined && value<field.min))throw Error(`Минимальное значение: ${field.min??'—'}`)}
+   else {
+    value=Number(raw)
+    if(!Number.isFinite(value)||(field.integer&&!Number.isInteger(value)))throw Error('Введите целое число в допустимом диапазоне')
+    if(field.min!==undefined&&value<field.min)throw Error(`Минимальное значение ${field.min}`)
+    if(field.max!==undefined&&value>field.max)throw Error(`Максимальное значение ${field.max}`)
+   }
   }else if(field.type==='numbers'){
    if(field.path.join('.')==='columnWidthsMm'&&String(raw).trim()===''){clearColumnWidths();return}
    value=parseNumbers(raw)
@@ -53,17 +58,14 @@ function runValue(run,style){return style?run?.style?.[style]:undefined}
 function addBranch(){const next=copy(props.node);next.branches??=[];next.branches.push({test:'data.condition',children:[]});emit('change',next)}
 function editBranch(i,test){const next=copy(props.node);next.branches[i].test=test;emit('change',next)}
 function deleteBranch(i){const next=copy(props.node);next.branches.splice(i,1);emit('change',next)}
+const overlay=computed(()=>props.node?.format?.placement?.mode==='overlay')
 const placementWarnings=computed(()=>{
  if(props.node?.type!=='image')return []
- const p=props.node.format?.placement||{}, mode=p.mode||'inline', anchor=p.anchor||'cell'
+ const p=props.node.format?.placement||{}
  const warnings=[]
- if(mode==='overlay')warnings.push('DOCX: задайте обеим картинкам одну привязку и пересекающиеся координаты. Порядок наложения: большее число выше. Canvas показывает структуру, наложение проверяйте в DOCX Preview.')
- if(p.zIndex!==undefined)warnings.push('PDF: порядок наложения zIndex пока не поддерживается.')
- if(mode==='floating')warnings.push('PDF: обтекание изображения не поддерживается. DOCX: поддерживается.')
- if(mode==='overlay'&&!['cell','paragraph'].includes(anchor))warnings.push('PDF: наложение с привязкой к странице/контейнеру пока не поддерживается; DOCX: привязка приблизительная.')
- if(mode!=='inline'&&(p.horizontal?.align&&p.horizontal.align!=='left'||p.vertical?.align&&p.vertical.align!=='top'))warnings.push('DOCX: align в текущем backend не применяется — учитываются offsetMm.')
- if(props.node.format?.rotationDeg)warnings.push('PDF: поворот изображения пока не поддерживается.')
- if(p.opacity!==undefined&&p.opacity!==1)warnings.push('PDF: прозрачность изображения пока не поддерживается.')
+ if(p.mode==='floating')warnings.push('Обтекание доступно в DOCX из JSON Layout.')
+ if(props.node.format?.rotationDeg)warnings.push('Для PDF из JSON Layout используйте уже повёрнутое изображение.')
+ if(p.opacity!==undefined&&p.opacity!==1)warnings.push('Для прозрачного фона в PDF используйте PNG с альфа-каналом.')
  return warnings
 })
 function valueText(field){const v=reads(field.path);return v==null?'':String(v)}
@@ -83,7 +85,14 @@ function valueText(field){const v=reads(field.path);return v==null?'':String(v)}
    <div class="muted small">Без columnWidthsMm колонки равны; Fill сохраняет режим при смене Canvas. При [30, 30, 30] и ширине 180 мм пропорционально получается [60, 60, 60].</div>
   </div>
   <div v-if="node.type==='container' && Number(node.format?.heightMm)>0" class="image-placement-notice image-placement-warning">Высота контейнера: в редакторе задаёт минимальную высоту. PDF/DOCX пока не гарантируют точно такую же высоту.</div>
-  <div v-if="node.type==='image'" class="image-placement-notice"><strong>Позиционирование изображения</strong><p>Горизонтальная группа изображений: Container → direction: horizontal, затем Image Units внутри контейнера.</p><p v-for="warning in placementWarnings" :key="warning" class="image-placement-warning">⚠ {{warning}}</p></div>
+  <div v-if="node.type==='image' && (overlay || placementWarnings.length)" class="image-placement-notice">
+   <template v-if="overlay">
+    <p v-if="!node.format?.widthMm || !node.format?.heightMm">Укажите ширину и высоту изображения.</p>
+    <p>Поставьте Image Unit после нужного абзаца или фонового изображения. Для точных координат от края листа выберите «Страница» и задайте смещения X и Y. Изображения в одном слое рисуются по порядку наложения.</p>
+    <button type="button" class="mini" @click="emit('preview')">Проверить наложение в PDF</button>
+   </template>
+   <p v-for="warning in placementWarnings" :key="warning" class="image-placement-warning">{{warning}}</p>
+  </div>
   <details v-for="(group,index) in groups" :key="group.name" class="property-group" open>
    <summary>{{group.name}} <span>{{group.fields.length}}</span></summary>
    <div class="property-grid">
